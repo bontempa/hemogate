@@ -1,0 +1,35 @@
+namespace hemogate
+
+test "normal proxy uses loopback and distinct endpoints" {
+    assert settings(["127.0.0.1","19443","dock.test:19443","127.0.0.1","9122","cert","key"]) is .Some(_)
+    assert settings(["0.0.0.0","19443","dock.test:19443","127.0.0.1","9122","cert","key"]) is .None
+    assert settings(["127.0.0.1","19443","dock.test:19443","127.0.0.1","19443","cert","key"]) is .None
+}
+
+test "public proxy validates authority and keeps upstream authentication" {
+    let authority = "dock.test:19443"
+    let headers = "GET / HTTP/1.1\r\nHost: DOCK.test:19443\r\nAuthorization: Bearer fixture\r\nX-Forwarded-For: 203.0.113.1\r\n\r\n"
+    let accepted = match request(std.bytes.of_str(headers), authority) {
+        .Ok(r) => std.text.from_utf8_slice(r.wire.view_of()) ?? "",
+        .Err(_) => "",
+    }
+    assert accepted == "GET / HTTP/1.1\r\nHost: DOCK.test:19443\r\nAuthorization: Bearer fixture\r\nConnection: close\r\n\r\n"
+    let unexpected = "POST / HTTP/1.1\r\nHost: dock.test:19443\r\nContent-Length: 1\r\nExpect: 100-continue\r\n\r\n"
+    assert request(std.bytes.of_str(unexpected), authority) is .Err(417)
+    let too_large = "POST / HTTP/1.1\r\nHost: dock.test:19443\r\nContent-Length: 8388609\r\n\r\n"
+    assert request(std.bytes.of_str(too_large), authority) is .Err(413)
+    let wrong_host = "GET / HTTP/1.1\r\nHost: other.test:19443\r\n\r\n"
+    assert request(std.bytes.of_str(wrong_host), authority) is .Err(421)
+}
+
+test "LAN mode requires RFC1918 listener and loopback upstream" {
+    assert lan_settings(["lan","eth0/22","192.168.100.10","443","dock.test","127.0.0.1","9122","cert","key","192.168.103.99"]) is .Some(_)
+    assert lan_settings(["lan","eth0/22","192.168.100.10","443","dock.test","127.0.0.1","9122","cert","key","192.168.104.1"]) is .None
+    assert lan_settings(["lan","eth0/22","192.168.100.10","443","dock.test","127.0.0.1","9122","cert","key",""]) is .None
+    assert lan_settings(["lan","eth0/24","8.8.8.8","443","dock.test","127.0.0.1","9122","cert","key"]) is .None
+    assert lan_settings(["lan","eth0/15","192.168.100.10","443","dock.test","127.0.0.1","9122","cert","key"]) is .None
+    assert lan_settings(["lan","eth0/12","172.31.1.2","9443","dock.test:9443","127.0.0.2","9122","cert","key","172.16.0.1"]) is .Some(_)
+    assert lan_settings(["lan","eth0/12","172.32.1.2","443","dock.test","127.0.0.1","9122","cert","key"]) is .None
+    assert lan_settings(["lan","eth0/8","10.1.2.3","443","dock.test","10.1.2.4","9122","cert","key"]) is .None
+    assert lan_settings(["lan","eth0/8","10.1.2.3","443","dock.test","127.0.0.1","9122","cert","key"]) is .Some(_)
+}

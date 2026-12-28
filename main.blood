@@ -1,0 +1,212 @@
+namespace hemogate
+
+shareable extern service Wire {
+    fn now() -> u64 = "hg_now";
+    fn context(name: [u8], cert: [u8], key: [u8]) -> u64 = "hg_tls_context";
+    fn context_free(ctx: u64) = "hg_tls_context_free";
+    fn listen(ip: u32, port: u16, backlog: i32) -> i32 = "hg_listen";
+    fn listen_lan(iface: [u8], ip: u32, prefix: u8, port: u16, backlog: i32) -> i32 = "hg_listen_lan";
+    fn accept(fd: i32) -> i32 = "hg_accept";
+    fn accept_lan(fd: i32, ip: u32, prefix: u8, peer: u32) -> i32 = "hg_accept_lan";
+    fn connect(ip: u32, port: u16, deadline: u64) -> i32 = "hg_connect";
+    fn close(fd: i32) = "hg_close";
+    fn stop(fd: i32) = "hg_stop";
+    fn handshake(ctx: u64, fd: i32, deadline: u64) -> u64 = "hg_handshake";
+    fn tls_free(tls: u64, deadline: u64) = "hg_tls_free";
+    fn tls_read(tls: u64, mut buf: [u8], deadline: u64) -> i32 = "hg_tls_read";
+    fn tls_write(tls: u64, buf: [u8], deadline: u64) -> i32 = "hg_tls_write";
+    fn recv(fd: i32, mut buf: [u8], deadline: u64) -> i32 = "hg_recv";
+    fn send(fd: i32, buf: [u8], deadline: u64) -> i32 = "hg_send";
+}
+
+const WORKERS: u64 = 8
+const BACKLOG: i32 = 32
+const CHUNK: u64 = 16384
+const HEADER_MS: u64 = 5000
+const HANDSHAKE_MS: u64 = 5000
+const REQUEST_IDLE_MS: u64 = 5000
+const BODY_MS: u64 = 30000
+const CONNECT_MS: u64 = 3000
+const WRITE_MS: u64 = 5000
+const RESPONSE_IDLE_MS: u64 = 60000
+
+priv struct Worker {
+    listener: i32
+    context: u64
+    authority: str
+    ip: u32
+    port: u16
+    lan_ip: u32 = 0
+    lan_prefix: u8 = 0
+    lan_peer: u32 = 0
+}
+
+priv fn head_end(data: std.bytes.Bytes, start: u64, end: u64) -> u64 {
+    for at in start..end {
+        if at >= 3 && data.byte(at - 3) == '\r' && data.byte(at - 2) == '\n' &&
+            data.byte(at - 1) == '\r' && data.byte(at) == '\n' { return at + 1 }
+    }
+    0
+}
+
+// Reads into a fixed scratch buffer, retaining any bytes coalesced with the header.
+priv fn read_head(tls: u64, upstream: i32, mut data: std.bytes.Bytes, deadline: u64) -> Result<(u64, u64), u16> needs { Wire } {
+    let used: u64 = 0
+    while used < HEAD_LIMIT {
+        let end = std.num.min(used + CHUNK, HEAD_LIMIT)
+        let got = if tls != 0 { Wire.tls_read(tls, mut data.slice_mut(used, end), deadline) }
+            else { Wire.recv(upstream, mut data.slice_mut(used, end), deadline) }
+        if got == -2 { return .Err(408) }
+        if got <= 0 { return .Err(400) }
+        let next = used + got.to_u64()
+        let boundary = head_end(data, used, next)
+        if boundary != 0 { return .Ok((boundary, next)) }
+        used = next
+    }
+    .Err(431)
+}
+
+priv fn send_all(tls: u64, upstream: i32, data: [u8], deadline: u64) -> bool needs { Wire } {
+    let off: u64 = 0
+    while off < data.len() {
+        let end = std.num.min(off + CHUNK, data.len())
+        let n = if tls != 0 { Wire.tls_write(tls, data[off..end], deadline) }
+            else { Wire.send(upstream, data[off..end], deadline) }
+        if n <= 0 { return false }
+        off += n.to_u64()
+    }
+    true
+}
+
+priv fn error_reply(tls: u64, code: u16) needs { Wire } {
+    let reason = match code {
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        413 => "Content Too Large",
+        417 => "Expectation Failed",
+        421 => "Misdirected Request",
+        431 => "Request Header Fields Too Large",
+        502 => "Bad Gateway",
+        504 => "Gateway Timeout",
+        _ => "Bad Request",
+    }
+    let text = "HTTP/1.1 ${code} ${reason}\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+    let _ = send_all(tls, -1, std.bytes.of_str(text), Wire.now() + WRITE_MS)
+}
+
+priv fn relay(tls: u64, upstream: i32, is_head: bool, mut data: std.bytes.Bytes) needs { Wire } {
+    let result = read_head(0, upstream, mut data, Wire.now() + RESPONSE_IDLE_MS)
+    let (head_len, used) = match result {
+        .Ok(v) => v,
+        .Err(code) => { error_reply(tls, if code == 408 { 504 } else { 502 }); return },
+    }
+    let .Some(reply) = response(data.view_range(0, head_len), is_head) else { error_reply(tls, 502); return }
+    if !send_all(tls, -1, reply.wire.view_of(), Wire.now() + WRITE_MS) { return }
+    let remaining = reply.length ?? std.u64.MAX
+    let finite = reply.length is .Some(_)
+    let n = std.num.min(used - head_len, remaining)
+    if !send_all(tls, -1, data.view_range(head_len, head_len + n), Wire.now() + WRITE_MS) { return }
+    if finite { remaining -= n }
+    while remaining > 0 {
+        let cap = std.num.min(CHUNK, remaining)
+        let got = Wire.recv(upstream, mut data.slice_mut(0, cap), Wire.now() + RESPONSE_IDLE_MS)
+        if got <= 0 { return }
+        let count = got.to_u64()
+        if !send_all(tls, -1, data.view_range(0, count), Wire.now() + WRITE_MS) { return }
+        if finite { remaining -= count }
+    }
+}
+
+priv fn transact(tls: u64, w: Worker) needs { Wire } {
+    let data = std.bytes.Bytes.zeroed(HEAD_LIMIT)
+    let (head_len, used) = match read_head(tls, -1, mut data, Wire.now() + HEADER_MS) {
+        .Ok(v) => v,
+        .Err(code) => { error_reply(tls, code); return },
+    }
+    let req = match request(data.view_range(0, head_len), w.authority) {
+        .Ok(r) => move r,
+        .Err(code) => { error_reply(tls, code); return },
+    }
+    // No upstream side effects until the full, bounded request body is present.
+    let body = std.bytes.Bytes.zeroed(req.length)
+    let have = std.num.min(used - head_len, req.length)
+    body.copy_from_slice(0, data.view_range(head_len, head_len + have), 0, have)
+    let deadline = Wire.now() + BODY_MS
+    while have < req.length {
+        let got = Wire.tls_read(tls, mut body.slice_mut(have, std.num.min(req.length, have + CHUNK)),
+            std.num.min(deadline, Wire.now() + REQUEST_IDLE_MS))
+        if got <= 0 { error_reply(tls, if got == -2 { 408 } else { 400 }); return }
+        have += got.to_u64()
+    }
+    let upstream = Wire.connect(w.ip, w.port, Wire.now() + CONNECT_MS)
+    if upstream < 0 { error_reply(tls, 502); return }
+    defer Wire.close(upstream)
+    let send_deadline = Wire.now() + WRITE_MS
+    if !send_all(0, upstream, req.wire.view_of(), send_deadline) || !send_all(0, upstream, body.view_of(), send_deadline) {
+        error_reply(tls, 502)
+        return
+    }
+    relay(tls, upstream, req.is_head, mut data)
+}
+
+priv fn serve_one(w: Worker, fd: i32) needs { Wire } {
+    defer Wire.close(fd)
+    let tls = Wire.handshake(w.context, fd, Wire.now() + HANDSHAKE_MS)
+    if tls == 0 { return }
+    defer Wire.tls_free(tls, Wire.now() + 250)
+    transact(tls, w)
+}
+
+priv fn worker(move w: Worker) needs { Wire } {
+    loop {
+        let fd = if w.lan_prefix != 0 { Wire.accept_lan(w.listener, w.lan_ip, w.lan_prefix, w.lan_peer) }
+            else { Wire.accept(w.listener) }
+        if fd < 0 { break }
+        serve_one(w, fd)
+    }
+    Wire.stop(w.listener)
+}
+
+// Each OS thread accepts and handles at most one peer at a time; no task queue.
+priv fn pool(w: Worker, count: u64) needs { Wire, std.sys.Threads } {
+    if count <= 1 { worker(w.clone()); return }
+    match std.sys.Thread.spawn(w.clone(), std.sys.Thread.Options {}, worker) {
+        .Ok(t) => {
+            pool(w, count - 1)
+            std.sys.Thread.join(move t)
+        },
+        .Err(_) => worker(w.clone()),
+    }
+}
+
+priv fn run(s: Settings) -> u8 needs { Wire, std.sys.Threads, std.sys.Stdio } {
+    let ctx = Wire.context(std.bytes.of_str(s.name), std.bytes.of_str(s.cert), std.bytes.of_str(s.key))
+    if ctx == 0 { std.sys.Stdio.eprintln("hemogate: TLS configuration failed"); return 1 }
+    defer Wire.context_free(ctx)
+    let fd = if s.lan_prefix != 0 {
+        Wire.listen_lan(std.bytes.of_str(s.lan_iface), s.listen_ip, s.lan_prefix, s.port, BACKLOG)
+    } else { Wire.listen(s.listen_ip, s.port, BACKLOG) }
+    if fd < 0 { std.sys.Stdio.eprintln("hemogate: could not listen"); return 1 }
+    defer Wire.close(fd)
+    let work = Worker {
+        listener: fd, context: ctx, authority: s.authority.clone(), ip: s.upstream_ip, port: s.upstream_port,
+        lan_ip: s.listen_ip, lan_prefix: s.lan_prefix, lan_peer: s.lan_peer,
+    }
+    pool(work, WORKERS)
+    std.sys.Stdio.eprintln("hemogate: accept loop stopped")
+    1
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let cmd = if args.len() == 0 { "" } else { args[0].clone() }
+    if cmd == "dashboard" && args.len() == 3 {
+        std.sys.Stdio.write_out(gate_dashboard(args[1],args[2],true)) ?? return 1
+        return 0
+    }
+    let .Some(s) = (if cmd == "lan" { lan_settings(args) } else { settings(args) }) else {
+        std.sys.Stdio.eprintln("usage: hemogate LISTEN_IP PORT AUTHORITY UPSTREAM_IP UPSTREAM_PORT CERT_PEM KEY_PEM\n       hemogate lan IFACE/PREFIX LISTEN_IP PORT AUTHORITY UPSTREAM_IP UPSTREAM_PORT CERT_PEM KEY_PEM [PEER_IP]\n       hemogate dashboard AUTHORITY UPSTREAM")
+        return 2
+    }
+    provide { Wire, std.sys.Threads.Live } { run(s) }
+}

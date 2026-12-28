@@ -1,0 +1,92 @@
+namespace hemogate
+
+// Values only appear in HTML text nodes, never in attributes, links or scripts.
+priv fn dashboard_text(value: str) -> str {
+    if value.is_empty() { return "Not specified" }
+    value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        .replace("\"", "&quot;").replace("'", "&#39;")
+}
+
+const GATE_STYLE: str = r##"
+.gate-wrap{max-width:960px}
+.gate-brand-icon{color:var(--blue)}
+.gate-wrap #theme{color:var(--text)}
+.gate-main{padding-top:clamp(24px,5vw,64px)}
+.gate-summary{margin-bottom:clamp(18px,3vw,28px);color:var(--muted);font-size:14px}
+.gate-route{display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);gap:var(--gap);align-items:center}
+.gate-endpoint{align-self:stretch}
+.gate-endpoint h2{margin-bottom:14px;font-size:16px}
+.gate-endpoint dl{display:grid;gap:12px}
+.gate-endpoint dt{color:var(--muted);font-size:12px}
+.gate-endpoint dd{margin-top:3px;font-size:14px;font-weight:560}
+.gate-endpoint code{white-space:pre-wrap;overflow-wrap:anywhere;font-family:ui-monospace,monospace}
+.gate-arrow{display:grid;place-items:center;width:36px;height:36px;color:var(--blue);background:var(--tint);border:1px solid var(--line);border-radius:50%}
+.gate-note{margin-top:var(--gap)}
+@media(max-width:560px){
+  .gate-route{grid-template-columns:minmax(0,1fr)}
+  .gate-arrow{justify-self:center;rotate:90deg}
+}
+"##
+
+pub fn gate_dashboard(authority: str, upstream: str, tls: bool) -> str {
+    let entered = dashboard_text(authority)
+    let destination = dashboard_text(upstream)
+    let protocol = if tls { "HTTPS" } else { "HTTP" }
+    let head = r##"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#101319">
+<title>hemogate · Reverse proxy</title>
+"##
+    let frame = r##"
+</head>
+<body>
+<a class="hc-skip" href="#main">Skip to content</a>
+<header class="hc-top">
+  <div class="hc-wrap gate-wrap">
+    <div class="hc-brand" translate="no">
+      <svg class="hc-icon gate-brand-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M5 20V5h14v15M3 20h5m8 0h5M9 12h6m-2.5-2.5L15 12l-2.5 2.5"/></svg>
+      hemogate
+    </div>
+    <div class="hc-end"><button id="theme" type="button" hidden></button></div>
+  </div>
+</header>
+<main id="main" class="hc-wrap hc-main gate-wrap gate-main" tabindex="-1">
+  <div class="hc-head">
+    <h1>Reverse proxy</h1>
+    <span class="hc-badge">Read-only</span>
+  </div>
+  <p class="gate-summary">A local preview of the route you supplied.</p>
+  <div class="gate-route">
+    <section class="hc-card gate-endpoint" aria-labelledby="incoming">
+      <h2 id="incoming">Incoming requests</h2>
+      <dl>
+"##
+    let middle = r##"
+      </dl>
+    </section>
+    <span class="gate-arrow" aria-hidden="true"><svg viewBox="0 0 24 24" class="hc-icon" focusable="false"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></span>
+    <section class="hc-card gate-endpoint" aria-labelledby="upstream">
+      <h2 id="upstream">Upstream</h2>
+      <dl>
+"##
+    let tail = r##"
+      </dl>
+    </section>
+  </div>
+  <p class="hc-note hc-info gate-note">This page does not check the proxy or the upstream.</p>
+</main>
+<script>
+const themeButton = document.getElementById('theme');
+Hemo.theme(themeButton);
+themeButton.hidden = false;
+</script>
+</body>
+</html>
+"##
+    let route_in = "<div><dt>Authority</dt><dd><code id=\"authority\" translate=\"no\"><bdi>${entered}</bdi></code></dd></div>\n<div><dt>Client protocol</dt><dd id=\"protocol\" translate=\"no\">${protocol}</dd></div>\n"
+    let route_out = "<div><dt>Destination</dt><dd><code id=\"destination\" translate=\"no\"><bdi>${destination}</bdi></code></dd></div>\n"
+    "${head}${hemocore.ui.STYLE}\n${hemocore.ui.SCRIPT}\n<style>${GATE_STYLE}</style>\n${frame}${route_in}${middle}${route_out}${tail}"
+}

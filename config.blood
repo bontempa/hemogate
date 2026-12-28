@@ -1,0 +1,125 @@
+namespace hemogate
+
+priv struct Settings {
+    listen_ip: u32
+    port: u16
+    authority: str
+    name: str
+    upstream_ip: u32
+    upstream_port: u16
+    cert: str
+    key: str
+    lan_iface: str = ""
+    lan_prefix: u8 = 0
+    lan_peer: u32 = 0
+}
+
+priv fn decimal(text: [u8], limit: u64) -> u64 {
+    if text.len() == 0 { return limit + 1 }
+    let n: u64 = 0
+    for b in text {
+        if b < '0' || b > '9' { return limit + 1 }
+        if n > limit / 10 { return limit + 1 }
+        n = n * 10 + (b - '0').to_u64()
+        if n > limit { return limit + 1 }
+    }
+    n
+}
+
+priv fn parse_port(s: str) -> u16 {
+    let n = decimal(std.bytes.of_str(s), 65535)
+    if n > 65535 { return 0 }
+    n.to_u16()
+}
+
+priv fn ipv4(s: str) -> Option<u32> {
+    let parts = s.split(".")
+    if parts.len() != 4 { return .None }
+    let ip: u32 = 0
+    for p in parts {
+        if p.len() > 3 || (p.len() > 1 && p.byte(0) == '0') { return .None }
+        let n = decimal(std.bytes.of_str(p), 255)
+        if n > 255 { return .None }
+        ip = ip * 256 + n.to_u32()
+    }
+    .Some(ip)
+}
+
+priv fn loopback(s: str) -> u32 {
+    if !s.starts_with("127.") { return 0 }
+    ipv4(s) ?? 0
+}
+
+priv fn dns_name(name: str) -> bool {
+    if name.len() > 253 { return false }
+    let labels = name.split(".")
+    let has_letter = false
+    for label in labels {
+        if label.len() == 0 || label.len() > 63 || label.byte(0) == '-' || label.byte(label.len() - 1) == '-' { return false }
+        for i in 0..label.len() {
+            let b = label.byte(i)
+            if b >= 'a' && b <= 'z' { has_letter = true }
+            else if !(b >= '0' && b <= '9') && b != '-' { return false }
+        }
+    }
+    has_letter
+}
+
+priv fn settings(args: Vec<str>) -> Option<Settings> {
+    if args.len() != 7 { return .None }
+    let ip = loopback(args[0])
+    let port = parse_port(args[1])
+    let host = args[2].split(":")
+    let upstream_ip = loopback(args[3])
+    let upstream_port = parse_port(args[4])
+    if ip == 0 || port == 0 || upstream_ip == 0 || upstream_port == 0 || host.len() != 2 { return .None }
+    if ip == upstream_ip && port == upstream_port { return .None }
+    let advertised_port = parse_port(host[1])
+    if !dns_name(host[0]) || advertised_port == 0 || host[1] != "${advertised_port}" { return .None }
+    if args[5].is_empty() || args[6].is_empty() { return .None }
+    .Some(Settings {
+        listen_ip: ip, port: port, authority: args[2].clone(), name: host[0].clone(),
+        upstream_ip: upstream_ip, upstream_port: upstream_port,
+        cert: args[5].clone(), key: args[6].clone(),
+    })
+}
+
+priv fn lan_settings(args: Vec<str>) -> Option<Settings> {
+    if (args.len() != 9 && args.len() != 10) || args[0] != "lan" { return .None }
+    let device = args[1].split("/")
+    if device.len() != 2 || device[0].is_empty() || device[0].len() > 15 { return .None }
+    let iface = device[0]
+    for b in std.bytes.of_str(iface) {
+        if !(b >= 'a' && b <= 'z') && !(b >= 'A' && b <= 'Z') && !(b >= '0' && b <= '9') &&
+            b != '_' && b != '-' && b != '.' { return .None }
+    }
+    let prefix = decimal(std.bytes.of_str(device[1]), 32)
+    let ip = ipv4(args[2]) ?? return .None
+    // The entire admitted subnet must fit in a single RFC1918 block.
+    let minimum: u64 = if (ip & 0xff000000) == 0x0a000000 { 8 }
+        else if (ip & 0xfff00000) == 0xac100000 { 12 }
+        else if (ip & 0xffff0000) == 0xc0a80000 { 16 }
+        else { return .None }
+    if prefix < minimum || prefix > 32 || device[1] != "${prefix}" { return .None }
+    let peer: u32 = 0
+    if args.len() == 10 {
+        peer = ipv4(args[9]) ?? return .None
+        let shift = (32 - prefix).to_u32()
+        if peer == 0 || (peer >> shift) != (ip >> shift) { return .None }
+    }
+    let port = parse_port(args[3])
+    let host = args[4].split(":")
+    let upstream_ip = loopback(args[5])
+    let upstream_port = parse_port(args[6])
+    if port == 0 || upstream_ip == 0 || upstream_port == 0 || host.len() == 0 || host.len() > 2 ||
+        !dns_name(host[0]) || args[7].is_empty() || args[8].is_empty() { return .None }
+    if host.len() == 2 {
+        let advertised_port = parse_port(host[1])
+        if advertised_port == 0 || host[1] != "${advertised_port}" { return .None }
+    }
+    .Some(Settings {
+        listen_ip: ip, port: port, authority: args[4].clone(), name: host[0].clone(),
+        upstream_ip: upstream_ip, upstream_port: upstream_port, cert: args[7].clone(), key: args[8].clone(),
+        lan_iface: iface.clone(), lan_prefix: prefix.to_u8(), lan_peer: peer,
+    })
+}

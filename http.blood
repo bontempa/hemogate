@@ -1,0 +1,186 @@
+namespace hemogate
+
+const HEAD_LIMIT: u64 = 32768
+const BODY_LIMIT: u64 = 8388608
+
+priv struct Field {
+    name: str
+    start: u64
+    end: u64
+    value_start: u64
+    value_end: u64
+}
+
+priv struct Head {
+    first: str
+    fields: Vec<Field>
+}
+
+priv struct Request {
+    wire: std.bytes.Bytes
+    length: u64
+    is_head: bool
+}
+
+priv struct Response {
+    wire: std.bytes.Bytes
+    length: Option<u64>
+}
+
+priv fn is_token_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') ||
+        b == '!' || b == '#' || b == '$' || b == '%' || b == '&' || b == 39 || b == '*' ||
+        b == '+' || b == '-' || b == '.' || b == '^' || b == '_' || b == '`' || b == '|' || b == '~'
+}
+
+priv fn is_token(s: [u8]) -> bool {
+    if s.len() == 0 { return false }
+    for b in s { if !is_token_byte(b) { return false } }
+    true
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn eq_ascii(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if ascii_lower(a[i]) != ascii_lower(b[i]) { return false } }
+    true
+}
+
+priv fn ows(b: u8) -> bool { b == ' ' || b == '\t' }
+
+priv fn parse_head(bytes: [u8]) -> Option<Head> {
+    let start: u64 = 0
+    let first: str = ""
+    let fields: Vec<Field> = []
+    for i in 0..bytes.len() {
+        if bytes[i] != '\n' { continue }
+        if i <= start || bytes[i - 1] != '\r' { return .None }
+        let end = i - 1
+        if end == start {
+            if first.is_empty() || i + 1 != bytes.len() { return .None }
+            return .Some(Head { first: move first, fields: move fields })
+        }
+        if start == 0 {
+            for at in start..end { if bytes[at] < 32 || bytes[at] >= 127 { return .None } }
+            first = std.text.from_utf8_slice(bytes[start..end]) ?? ""
+        } else {
+            if fields.len() >= 100 { return .None }
+            let colon = start
+            while colon < end && bytes[colon] != ':' { colon += 1 }
+            if colon == end || !is_token(bytes[start..colon]) { return .None }
+            let key = std.text.from_utf8_slice(bytes[start..colon]) ?? ""
+            let lo = colon + 1
+            let hi = end
+            for at in lo..hi {
+                let b = bytes[at]
+                if (b < 32 && b != '\t') || b == 127 { return .None }
+            }
+            while lo < hi && ows(bytes[lo]) { lo += 1 }
+            while hi > lo && ows(bytes[hi - 1]) { hi -= 1 }
+            fields.push(Field { name: std.text.ascii_lower_str(key), start: start, end: i + 1, value_start: lo, value_end: hi })
+        }
+        start = i + 1
+    }
+    .None
+}
+
+priv fn connection_ok(value: [u8]) -> bool {
+    let text = std.text.from_utf8_slice(value) ?? ""
+    for item in text.split(",") {
+        let s = item.trim()
+        let b = std.bytes.of_str(s)
+        if !eq_ascii(b, std.bytes.of_str("close")) && !eq_ascii(b, std.bytes.of_str("keep-alive")) { return false }
+    }
+    true
+}
+
+priv fn not_forwarded(name: str) -> bool {
+    name == "connection" || name == "proxy-connection" || name == "keep-alive" ||
+    name == "proxy-authorization" || name == "proxy-authenticate" || name == "te" ||
+    name == "forwarded" || name.starts_with("x-forwarded-") || name == "x-real-ip"
+}
+
+priv fn request(bytes: [u8], authority: str) -> Result<Request, u16> {
+    let .Some(head) = parse_head(bytes) else { return .Err(400) }
+    let words = head.first.split(" ")
+    if words.len() != 3 || words[2] != "HTTP/1.1" || !is_token(std.bytes.of_str(words[0])) { return .Err(400) }
+    if words[0] == "CONNECT" || words[0] == "TRACE" { return .Err(405) }
+    let target = words[1]
+    if !target.starts_with("/") || target.starts_with("//") || target.contains("#") || target.contains("\\") { return .Err(400) }
+
+    let saw_host = false
+    let saw_length = false
+    let length: u64 = 0
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 24)
+    out.push_str(head.first)
+    out.push_str("\r\n")
+    for field in head.fields {
+        let value = bytes[field.value_start..field.value_end]
+        if field.name == "host" {
+            if saw_host { return .Err(400) }
+            if !eq_ascii(value, std.bytes.of_str(authority)) { return .Err(421) }
+            saw_host = true
+        } else if field.name == "content-length" {
+            if saw_length { return .Err(400) }
+            // The header must be exactly one nonnegative decimal, never a list.
+            if value.len() == 0 { return .Err(400) }
+            for b in value { if b < '0' || b > '9' { return .Err(400) } }
+            length = decimal(value, BODY_LIMIT)
+            if length > BODY_LIMIT { return .Err(413) }
+            saw_length = true
+        } else if field.name == "upgrade" || field.name == "transfer-encoding" || field.name == "trailer" {
+            return .Err(400)
+        } else if field.name == "expect" {
+            return .Err(417)
+        } else if field.name == "connection" && !connection_ok(value) {
+            // Do not let hop-by-hop nominations remove Host, framing, or application headers.
+            return .Err(400)
+        }
+        if field.name != "content-length" && !not_forwarded(field.name) {
+            out.push_bytes(bytes[field.start..field.end])
+        }
+    }
+    if !saw_host { return .Err(400) }
+    if saw_length { out.push_str("Content-Length: ${length}\r\n") }
+    out.push_str("Connection: close\r\n\r\n")
+    .Ok(Request {
+        wire: move out, length: length, is_head: words[0] == "HEAD",
+    })
+}
+
+priv fn response(bytes: [u8], is_head: bool) -> Option<Response> {
+    let .Some(head) = parse_head(bytes) else { return .None }
+    if !head.first.starts_with("HTTP/1.1 ") && !head.first.starts_with("HTTP/1.0 ") { return .None }
+    if head.first.len() < 13 || head.first.byte(12) != ' ' { return .None }
+    let code = decimal(std.bytes.of_str(head.first)[9..12], 599)
+    // This proxy neither negotiates upgrades nor permits interim responses.
+    if code < 200 || code > 599 { return .None }
+    let length: Option<u64> = .None
+    let chunked = false
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 24)
+    out.push_str(head.first)
+    out.push_str("\r\n")
+    for field in head.fields {
+        let value = bytes[field.value_start..field.value_end]
+        if field.name == "content-length" {
+            if length is .Some(_) || chunked { return .None }
+            let n = decimal(value, 9223372036854775807)
+            if n > 9223372036854775807 { return .None }
+            length = .Some(n)
+        } else if field.name == "transfer-encoding" {
+            if chunked || length is .Some(_) || !head.first.starts_with("HTTP/1.1 ") || !eq_ascii(value, std.bytes.of_str("chunked")) { return .None }
+            chunked = true
+        } else if field.name == "upgrade" || (field.name == "connection" && !connection_ok(value)) {
+            return .None
+        }
+        if !not_forwarded(field.name) {
+            out.push_bytes(bytes[field.start..field.end])
+        }
+    }
+    if is_head || code == 204 || code == 304 { length = .Some(0) }
+    out.push_str("Connection: close\r\n\r\n")
+    .Some(Response { wire: move out, length: length })
+}

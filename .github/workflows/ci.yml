@@ -1,0 +1,95 @@
+name: CI
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_call:
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate version and release notes
+        id: version
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          version=$(awk -F'"' '/^    version:/ {print $2}' package.blood)
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ $GITHUB_REF == refs/tags/* ]]; then
+            [[ $GITHUB_REF_NAME == "v$version" ]]
+            if [[ $ARCH == amd64 ]]; then
+              awk -v ver="$version" '/^## / {show=($2==ver); next} show' CHANGELOG.md > notes.md
+              grep -q '[^[:space:]]' notes.md
+            fi
+          fi
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+      - name: Install native build tools and OpenSSL headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y binutils clang-18 lld-18 gcc libc6-dev libssl-dev openssl
+          openssl version | grep '^OpenSSL 3\.'
+      - name: Verify sources, test and build the native executable
+        run: |
+          source .github/scripts/blood.sh
+          git diff --exit-code -- package.lock
+          (cd hemocore && sha256sum -c SHA256SUMS)
+          blood check
+          blood lint
+          blood test
+          blood build hemogate.main --release -o ./hemogate
+          readelf -l ./hemogate | grep -E 'Requesting program interpreter: /lib(64)?/ld-linux-'
+          needed=$(readelf -d ./hemogate)
+          for soname in libc.so.6 libssl.so.3 libcrypto.so.3; do
+            grep -F "Shared library: [$soname]" <<< "$needed"
+          done
+      - name: Test dashboard in Chromium
+        if: matrix.arch == 'amd64'
+        run: |
+          npm install --prefix "$RUNNER_TEMP/ui" --no-save --ignore-scripts playwright-core@1.66.1
+          "$RUNNER_TEMP/ui/node_modules/.bin/playwright-core" install --with-deps chromium
+          ./hemogate dashboard gate.test:443 127.0.0.1:9122 > "$RUNNER_TEMP/dashboard.html"
+          NODE_PATH="$RUNNER_TEMP/ui/node_modules" node tests/ui.cjs "$RUNNER_TEMP/dashboard.html"
+      - name: Build and smoke-test the native Docker image
+        env:
+          ARCH: ${{ matrix.arch }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          image="hg-pkg-$ARCH"
+          TMPDIR="$RUNNER_TEMP" REVISION="$GITHUB_SHA" ./image.sh "$image"
+          [[ $(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image") == "linux/$ARCH" ]]
+          python3 -B smoke.py "$image"
+      - name: Package the tested executable and image
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          install -m 755 ./hemogate "hemogate-linux-$ARCH"
+          sha256sum "hemogate-linux-$ARCH" > "SHA256SUMS-$ARCH"
+          docker save "hg-pkg-$ARCH" | gzip > "image-$ARCH.tar.gz"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: linux-${{ matrix.arch }}
+          path: |
+            hemogate-linux-${{ matrix.arch }}
+            SHA256SUMS-${{ matrix.arch }}
+            image-${{ matrix.arch }}.tar.gz
+            notes.md
+          if-no-files-found: error
+          retention-days: 1
