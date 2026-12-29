@@ -2,7 +2,9 @@
 
 [![CI](https://github.com/bontempa/hemogate/actions/workflows/ci.yml/badge.svg)](https://github.com/bontempa/hemogate/actions/workflows/ci.yml) · [Releases](https://github.com/bontempa/hemogate/releases) · [Container](https://github.com/bontempa/hemogate/pkgs/container/hemogate-proxy) · [MIT](LICENSE)
 
-Put HTTPS in front of one local HTTP service without opening a public port. HemoGate runs on Linux x86-64 and ARM64 and needs no cloud account. It is part of the Hemo suite alongside [Hemodock](https://github.com/bontempa/hemodock), [Hemofiles](https://github.com/bontempa/hemofiles), [Hemoscout](https://github.com/bontempa/hemoscout) and [Hemovane](https://github.com/bontempa/hemovane).
+Put HTTPS in front of one local HTTP service without opening a public port. HemoGate runs on Linux x86-64 and ARM64 and needs no cloud account.
+
+[Hemo Suite](https://github.com/bontempa/hemo-suite) · [Hemodock](https://github.com/bontempa/hemodock) · [Hemofiles](https://github.com/bontempa/hemofiles) · [HemoGate](https://github.com/bontempa/hemogate) · [Hemoscout](https://github.com/bontempa/hemoscout) · [Hemovane](https://github.com/bontempa/hemovane)
 
 ## Try it on loopback
 
