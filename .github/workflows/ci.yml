@@ -1,9 +1,13 @@
 name: CI
 on:
   push:
-    branches: ['**']
+    branches-ignore: ['dependabot/**']
   pull_request:
+  workflow_dispatch:
   workflow_call:
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 permissions:
   contents: read
 jobs:
@@ -17,6 +21,7 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     defaults:
       run:
         shell: bash
@@ -41,10 +46,26 @@ jobs:
           printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
       - name: Install native build tools and OpenSSL headers
         run: |
-          sudo apt-get update
-          sudo apt-get install -y binutils clang-18 lld-18 gcc libc6-dev libssl-dev openssl
+          missing=()
+          for package in binutils clang-18 lld-18 gcc libc6-dev libssl-dev openssl; do
+            if [[ $(dpkg-query -W -f='${db:Status-Eflag} ${db:Status-Status}' "$package" 2>/dev/null) != 'ok installed' ]]; then
+              missing+=("$package")
+            fi
+          done
+          if (( ${#missing[@]} )); then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends "${missing[@]}"
+          fi
           openssl version | grep '^OpenSSL 3\.'
+      - name: Cache Blood SDK download
+        if: runner.os == 'Linux' && github.ref_type != 'tag'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/blood-sdk
+          key: blood-sdk-linux-${{ runner.arch }}-${{ hashFiles('.github/scripts/blood.sh') }}
       - name: Verify sources, test and build the native executable
+        env:
+          BLOOD_SDK_DOWNLOAD_DIR: ${{ github.ref_type != 'tag' && format('{0}/blood-sdk', runner.temp) || '' }}
         run: |
           source .github/scripts/blood.sh
           git diff --exit-code -- package.lock
@@ -75,7 +96,7 @@ jobs:
           [[ $(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image") == "linux/$ARCH" ]]
           python3 -B smoke.py "$image"
       - name: Package the tested executable and image
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         env:
           ARCH: ${{ matrix.arch }}
         run: |
@@ -83,7 +104,7 @@ jobs:
           sha256sum "hemogate-linux-$ARCH" > "SHA256SUMS-$ARCH"
           docker save "hg-pkg-$ARCH" | gzip > "image-$ARCH.tar.gz"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         with:
           name: linux-${{ matrix.arch }}
           path: |
@@ -92,4 +113,5 @@ jobs:
             image-${{ matrix.arch }}.tar.gz
             notes.md
           if-no-files-found: error
+          compression-level: 0
           retention-days: 1
