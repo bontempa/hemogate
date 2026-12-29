@@ -35,7 +35,9 @@ Hemo suite HTTPS reverse proxy. Blood handles configuration, routing, header pol
 
 ## Local build
 
-Use the Blood toolchain in `package.blood`, a C compiler, OpenSSL headers, Linux glibc, Docker, Bash and binutils. Use a private `TMPDIR`. Build and test with `./verify.sh [path-to-hemodock]` (Python 3, curl, Node, `NODE_PATH` with playwright-core, `CHROMIUM` executable). This creates `hemogate:local` from the local executable and its libraries. Rebuild after OS library updates. Test certificates are ephemeral and not in the image.
+Use the Blood toolchain in `package.blood`, a C compiler, OpenSSL headers, Linux glibc, Docker, Bash and binutils. Use a private `TMPDIR`. Build and test with `./verify.sh` (Python 3, curl, Node, `NODE_PATH` with playwright-core, `CHROMIUM` executable). This creates `hemogate:local` from the local executable and its libraries. Rebuild after OS library updates. Test certificates are ephemeral and not in the image.
+
+To include the optional standalone pairing, pass the path to a public Hemodock Linux executable: `./verify.sh /path/to/hemodock`. The fixture uses token-file mode and a nonexistent Docker socket. It checks the dashboard, public health endpoint, and rejection of an unauthenticated job request through HTTPS. It does not test suite passkeys.
 
 ## Standalone
 
