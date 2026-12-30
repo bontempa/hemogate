@@ -6,7 +6,9 @@ cd "$(dirname "$0")"
 work=$(mktemp -d "$TMPDIR/gate-check.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 (cd hemocore && sha256sum -c SHA256SUMS)
+blood pkg fetch --offline
 blood check
+blood lint
 blood test
 blood build hemogate.main --release -o "$work/hemogate"
 install -m 755 "$work/hemogate" ./hemogate
