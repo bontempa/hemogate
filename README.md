@@ -17,7 +17,7 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 
   -keyout demo-tls/key.pem -out demo-tls/cert.pem
 docker run --rm --network host --read-only --cap-drop ALL --security-opt no-new-privileges \
   --user "$(id -u):$(id -g)" -v "$PWD/demo-tls:/tls:ro" \
-  ghcr.io/bontempa/hemogate-proxy:0.1.1 \
+  ghcr.io/bontempa/hemogate-proxy:0.1.2 \
   127.0.0.1 19443 dock.test:19443 127.0.0.1 9122 /tls/cert.pem /tls/key.pem
 ```
 
